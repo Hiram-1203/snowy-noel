@@ -316,6 +316,89 @@ function drawLite(t,lift) {
  c.restore()
 }
 
+// One byte range at a time per worker. Only use this path where the public
+// server supports ranges, and cache the assembled resource for later visits.
+const handModelSize=7819105
+async function loadResource(url,length,signal,advance) {
+  const key=new URL(url,location.href).href
+  let cache
+  try{
+    cache=await caches.open('noel-hand-0.10.14-v1')
+    const saved=await cache.match(key)
+    if(saved){
+      const bytes=new Uint8Array(await saved.arrayBuffer())
+      if(bytes.length===length){advance(length);return bytes}
+    }
+  }catch(e){/* Cache Storage is optional in in-app browsers. */}
+  const block=192*1024
+  const result=new Uint8Array(length)
+  let next=0
+  async function take(){
+    while(next<length){
+      const from=next,to=Math.min(length,from+block)
+      next=to
+      for(let attempt=0;attempt<3;attempt++){
+        const request=new AbortController()
+        const abort=()=>request.abort()
+        if(signal.aborted)throw new Error('Cancelled')
+        signal.addEventListener('abort',abort)
+        const timeout=setTimeout(abort,24000)
+        try{
+          const response=await fetch(key,{headers:{Range:'bytes='+from+'-'+(to-1)},signal:request.signal})
+          if(response.status===200 && from===0){
+            const whole=new Uint8Array(await response.arrayBuffer())
+            if(whole.length!==length)throw new Error('Incomplete file')
+            next=length
+            result.set(whole)
+            advance(length)
+            return
+          }
+          const expected='bytes '+from+'-'+(to-1)+'/'+length
+          if(response.status!==206||response.headers.get('content-range')!==expected)throw new Error('Invalid range')
+          const bytes=new Uint8Array(await response.arrayBuffer())
+          if(bytes.length!==to-from)throw new Error('Short response')
+          result.set(bytes,from)
+          advance(bytes.length)
+          break
+        }catch(e){
+          if(signal.aborted||attempt===2)throw e
+          await new Promise(done=>setTimeout(done,(attempt+1)*400))
+        }finally{
+          clearTimeout(timeout)
+          signal.removeEventListener('abort',abort)
+        }
+      }
+      if(from===0)return
+    }
+  }
+  await take()
+  await Promise.all([take(),take(),take()])
+  if(cache)try{await cache.put(key,new Response(result))}catch(e){}
+  return result
+}
+async function createTracker(controller,progress){
+  const {FilesetResolver,HandLandmarker}=await import('./vision.mjs')
+  const files=await FilesetResolver.forVisionTasks(new URL('./wasm',location.href).href)
+  const settings={runningMode:'VIDEO',numHands:1}
+  if(!controller || !location.hostname.endsWith('github.io')){
+    settings.baseOptions={modelAssetPath:new URL('./hand.task',location.href).href}
+    return HandLandmarker.createFromOptions(files,settings)
+  }
+  let loaded=0
+  const wasmSize=files.wasmBinaryPath.includes('nosimd')?9294247:9423986
+  const advance=n=>{loaded+=n;progress(Math.floor(loaded*100/(wasmSize+handModelSize)))}
+  const [modelAssetBuffer,wasm]=await Promise.all([
+    loadResource('./hand.task',handModelSize,controller.signal,advance),
+    loadResource(files.wasmBinaryPath,wasmSize,controller.signal,advance)
+  ])
+  if(controller.signal.aborted)throw new Error('Cancelled')
+  const path=URL.createObjectURL(new Blob([wasm],{type:'application/wasm'}))
+  try{
+    settings.baseOptions={modelAssetBuffer}
+    return await HandLandmarker.createFromOptions({...files,wasmBinaryPath:path},settings)
+  }finally{URL.revokeObjectURL(path)}
+}
+
 function makeScene(){
  const compact=Math.min(W,H)<650 || navigator.deviceMemory<=4
 const T=THREE, scene=new T.Scene(),cam=new T.OrthographicCamera(-1,1,1,-1,.1,100),gl=new T.WebGLRenderer({canvas:gpu,alpha:true,antialias:true})
@@ -669,10 +752,10 @@ function toggleMusic(){
 }
 document.addEventListener('click',e=>{if(!music.contains(e.target)&&!interval)toggleMusic()},{once:true,capture:true})
 music.onclick=toggleMusic
-let tracker,stream,enabled=false,lastSeen=null,timer,session=0
+let tracker,stream,loading,enabled=false,lastSeen=null,timer,session=0
 const video=document.createElement('video');video.muted=true;video.playsInline=true
 function say(s,ms=0){clearTimeout(timer);msg.textContent=s;if(ms)timer=setTimeout(()=>msg.textContent='',ms)}
-function stop(){session++;enabled=false;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;lastSeen=null;gestures.reset();hand.lastElementChild.textContent='开启手势';say('')}
+function stop(){session++;if(loading)loading.abort();loading=null;enabled=false;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;lastSeen=null;gestures.reset();hand.lastElementChild.textContent='开启手势';say('')}
 addEventListener('pagehide',stop)
 hand.onclick=async()=>{
  if(enabled)return stop()
@@ -686,10 +769,16 @@ hand.onclick=async()=>{
  if(id!==session){s.getTracks().forEach(t=>t.stop());return}
  stream=s;video.srcObject=s;await video.play()
  if(id!==session)return
- say('正在载入手势识别…')
+ say('正在载入手势识别，可先触屏操作…')
  if(!tracker){
- let {FilesetResolver,HandLandmarker}=await import('./vision.mjs')
- tracker=await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(new URL('./wasm',location.href).href),{baseOptions:{modelAssetPath:new URL('./hand.task',location.href).href},runningMode:'VIDEO',numHands:1})}
+ loading=window.AbortController?new AbortController():null
+ const created=await createTracker(loading,percent=>{
+   if(id===session)say(percent===100?'正在启动手势识别…':'手势加载 '+percent+'% · 可先触屏操作')
+ })
+ if(id!==session){created.close();return}
+ loading=null
+ tracker=created
+ }
  if(id!==session)return
  say('请将整只手放在镜头前')
  let lastTime=-1
