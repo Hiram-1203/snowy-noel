@@ -20,6 +20,9 @@ dialog:not([open]){display:none}dialog[open]{max-height:82vh;overflow:auto;z-ind
 @media(max-width:900px) and (orientation:landscape){nav{top:3%;flex-direction:row}header:before,header:after{display:none}}
 @media(max-height:480px){footer{bottom:0;transform:translateX(-50%) scale(.78)}header{top:3vh}}
 @media(min-width:721px) and (max-aspect-ratio:1/1){nav{top:2.4vh;right:2%;flex-direction:column}header:before,header:after{display:none}header{font-size:4.55vw}}
+#music[data-prompt]::before{content:attr(data-prompt);position:absolute;right:calc(100% + 9px);color:#ffefce;background:#091927d9;border-radius:20px;font:12px system-ui;letter-spacing:1px;padding:6px 10px;white-space:nowrap;pointer-events:none}
+#music{position:relative}
+@media(min-width:721px) and (orientation:landscape){#music[data-prompt]::before{right:0;top:calc(100% + 7px)}}
 </style>
 <canvas id=sky></canvas><canvas id=gpu aria-hidden="true" style="visibility:hidden"></canvas><canvas id=view aria-label="左右滑动旋转圣诞树，双指缩放"></canvas><canvas id=flakes style="pointer-events:none"></canvas>
 <header><i>✦</i>Merry Christmas<i>✦</i></header>
@@ -377,10 +380,35 @@ async function loadResource(url,length,signal,advance) {
   return result
 }
 async function createTracker(controller,progress){
-  const {FilesetResolver,HandLandmarker}=await import('./vision.mjs')
+  const {FilesetResolver,HandLandmarker}=await import('./vision.js')
   const files=await FilesetResolver.forVisionTasks(new URL('./wasm',location.href).href)
   const settings={runningMode:'VIDEO',numHands:1}
-  if(!controller || !location.hostname.endsWith('github.io')){
+  if(!location.hostname.endsWith('github.io')){
+    const options=controller?{signal:controller.signal}:{}
+    async function download(url){
+      for(let attempt=0;attempt<3;attempt++){
+        try{
+          const r=await fetch(url,options)
+          if(!r.ok)throw Error('Cannot load camera model')
+          const bytes=await r.arrayBuffer()
+          const expected=url.endsWith('.task')?handModelSize:url.includes('nosimd')?9294247:9423986
+          if(bytes.byteLength!==expected)throw Error('Incomplete camera file')
+          return bytes
+        }catch(err){
+          if(attempt===2||(controller&&controller.signal.aborted))throw err
+          await new Promise(done=>setTimeout(done,(attempt+1)*600))
+        }
+      }
+    }
+    const [binary,model]=await Promise.all([download(files.wasmBinaryPath),download('./hand.task')])
+    progress(100)
+    const localWasm=URL.createObjectURL(new Blob([binary],{type:'application/wasm'}))
+    try{
+      settings.baseOptions={modelAssetBuffer:new Uint8Array(model)}
+      return await HandLandmarker.createFromOptions({...files,wasmBinaryPath:localWasm},settings)
+    }finally{URL.revokeObjectURL(localWasm)}
+  }
+  if(!controller){
     settings.baseOptions={modelAssetPath:new URL('./hand.task',location.href).href}
     return HandLandmarker.createFromOptions(files,settings)
   }
@@ -742,34 +770,126 @@ function chime(){
  }
  if(i%4===0)tone(130.81,t,.024,1.3)
 }
-function toggleMusic(){
- if(interval){clearInterval(interval);interval=null;audio.suspend();mute.style.display='';music.title='播放音乐'}
- else{
- const AudioClass = window.AudioContext || window.webkitAudioContext;if(!AudioClass){say("当前浏览器不支持音乐播放",3000);return} audio=audio||new AudioClass();audio.resume();mute.style.display='none';music.title='暂停音乐'
- chime();interval=setInterval(chime,242)
- }
+// Use the existing bell arrangement as a media element in mobile WebViews.
+// Keep the original synthesizer for file: use and media decoding failures.
+const bells=document.createElement('audio')
+bells.preload='none'
+bells.loop=true
+bells.setAttribute('playsinline','')
+bells.setAttribute('webkit-playsinline','')
+bells.src='./bells.mp3'
+document.body.appendChild(bells)
+let wantsMusic=true, playing=false, playId=0, pendingPlay=false
+function showMusic(on){
+ playing=on
+ mute.style.display=on?'none':''
+ music.setAttribute('aria-pressed',String(on))
+ music.title=on?'暂停音乐':'播放音乐'
  music.setAttribute('aria-label',music.title)
+ music.dataset.state=on?'playing':'paused'
+ if(on)music.removeAttribute('data-prompt')
 }
-document.addEventListener('click',e=>{if(!music.contains(e.target)&&!interval)toggleMusic()},{once:true,capture:true})
-music.onclick=toggleMusic
+showMusic(false)
+setTimeout(()=>{if(wantsMusic&&!playing)music.dataset.prompt='点此播放音乐'},1800)
+function pauseMusic(){
+ ++playId
+ pendingPlay=false
+ bells.pause()
+ if(interval){clearInterval(interval);interval=null}
+ if(audio)audio.suspend().catch(()=>{})
+ showMusic(false)
+}
+async function startMusic(explicit=false){
+ if(!wantsMusic||playing||document.hidden)return
+ if(pendingPlay&&!explicit)return
+ const id=++playId
+ pendingPlay=true
+ const current=()=>id===playId&&wantsMusic&&!document.hidden
+ try{
+   if(location.protocol==='file:')throw new Error('Offline')
+   await bells.play()
+   if(current()&&!bells.paused)showMusic(true)
+ }catch(err){
+   if(!current())return
+   if(err.name==='NotAllowedError'&&!explicit)return
+   try{
+     const Engine=window.AudioContext||window.webkitAudioContext
+     audio=audio||new Engine()
+     await audio.resume()
+     if(!current()||audio.state!=='running')return
+     if(!interval){chime();interval=setInterval(chime,242)}
+     showMusic(true)
+   }catch(e){if(current()&&explicit)say('音乐未能播放，请检查媒体音量并再点一次音符',4000)}
+ }finally{if(id===playId)pendingPlay=false}
+}
+bells.onplaying=()=>{if(wantsMusic&&!document.hidden)showMusic(true);else bells.pause()}
+bells.onpause=()=>{if(!interval&&bells.paused)showMusic(false)}
+function tryOnGesture(event){
+ if(!music.contains(event.target)&&wantsMusic&&!playing)startMusic(true)
+}
+for(const type of ['touchend','pointerup','click'])document.addEventListener(type,tryOnGesture,{capture:true,passive:true})
+music.onclick=()=>{
+ if(playing){wantsMusic=false;pauseMusic();return}
+ wantsMusic=true
+ startMusic(true)
+}
+document.addEventListener('WeixinJSBridgeReady',()=>startMusic(),{once:true})
+document.addEventListener('visibilitychange',()=>document.hidden?pauseMusic():startMusic())
+addEventListener('pagehide',pauseMusic)
+addEventListener('pageshow',()=>startMusic())
+
 let tracker,stream,loading,enabled=false,lastSeen=null,timer,session=0
 const video=document.createElement('video');video.muted=true;video.playsInline=true
+video.autoplay=true
+video.setAttribute('playsinline','')
+video.setAttribute('webkit-playsinline','')
+video.setAttribute('muted','')
+video.setAttribute('aria-label','前置摄像头预览，仅在本机处理')
+video.style.cssText='display:none;position:fixed;left:4%;top:12%;width:clamp(72px,20vw,130px);height:clamp(82px,23vw,145px);border:1px solid #ead7af88;border-radius:14px;object-fit:cover;transform:scaleX(-1);pointer-events:none;z-index:2;background:#0b1926'
+document.body.appendChild(video)
+let guard
 function say(s,ms=0){clearTimeout(timer);msg.textContent=s;if(ms)timer=setTimeout(()=>msg.textContent='',ms)}
-function stop(){session++;if(loading)loading.abort();loading=null;enabled=false;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;lastSeen=null;gestures.reset();hand.lastElementChild.textContent='开启手势';say('')}
+function stop(){session++;clearTimeout(guard);video.style.display="none";video.pause();if(loading)loading.abort();loading=null;enabled=false;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;lastSeen=null;gestures.reset();hand.lastElementChild.textContent='开启手势';say('')}
 addEventListener('pagehide',stop)
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&stream)stop()})
 hand.onclick=async()=>{
  if(enabled)return stop()
  if(location.protocol==='file:'||!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
-   say('这里无法使用摄像头，可直接滑动、双指缩放，或在系统浏览器打开网页版。',5200)
+   say('当前浏览器没有开放相机。请点右上角「…」用系统浏览器打开，再点开启手势。',8000)
    return
  }
  enabled=true;let id=++session;hand.lastElementChild.textContent='关闭手势';say('请允许使用摄像头')
+ let phase='permission'
+ function deadline(ms,text){
+   clearTimeout(guard)
+   guard=setTimeout(()=>{if(id===session){stop();say(text,8000)}},ms)
+ }
+ deadline(25000,'相机授权未完成。请检查微信的相机权限，或用系统浏览器打开。')
  try{
- let s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:640,height:480},audio:false})
+ let s
+ try{
+   s=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'user'},width:{ideal:640},height:{ideal:480}},audio:false})
+ }catch(e){
+   if(id!==session||!['OverconstrainedError','NotSupportedError','NotReadableError','AbortError','TypeError'].includes(e.name))throw e
+   if(e.name==='NotReadableError'||e.name==='AbortError'){
+     say('相机启动较慢，正在重试…')
+     await new Promise(done=>setTimeout(done,650))
+     if(id!==session)return
+     if(document.hidden)return stop()
+   }
+   s=await navigator.mediaDevices.getUserMedia({video:true,audio:false})
+ }
  if(id!==session){s.getTracks().forEach(t=>t.stop());return}
- stream=s;video.srcObject=s;await video.play()
+ stream=s;phase='preview'
+ deadline(12000,'摄像头没有返回画面，请关闭其他相机应用或在系统浏览器中重试。')
+ video.style.display='block'
+ video.srcObject=s
+ s.getVideoTracks()[0].onended=()=>{if(id===session){stop();say('摄像头已关闭，可再次开启手势',4200)}}
+ await video.play()
  if(id!==session)return
- say('正在载入手势识别，可先触屏操作…')
+ phase='model'
+ deadline(60000,'手势加载超时，已关闭相机。请检查网络再试。')
+ say('相机已开启，正在加载手势识别…')
  if(!tracker){
  loading=window.AbortController?new AbortController():null
  const created=await createTracker(loading,percent=>{
@@ -781,6 +901,7 @@ hand.onclick=async()=>{
  }
  if(id!==session)return
  say('请将整只手放在镜头前')
+ clearTimeout(guard)
  let lastTime=-1
  function tick(){
  if(id!==session)return
@@ -803,7 +924,12 @@ hand.onclick=async()=>{
  setTimeout(tick,38)
  }catch{stop();say('识别中断，请重新开启手势',4000)}}
  tick()
- }catch(e){if(id!==session)return;let hint=stream?'手势模型载入失败':'无法使用摄像头，请在系统浏览器中允许相机权限';stop();say(hint+'，也可拖动或双指缩放',5500)}}
+ }catch(e){if(id!==session)return;let hint='请检查微信的相机权限，或点右上角「…」用系统浏览器打开'
+ if(phase==='model')hint='手势组件下载或启动失败，已关闭相机，请重试'
+ else if(phase==='preview')hint='相机预览无法启动，请用系统浏览器重试'
+ else if(e.name==='NotReadableError')hint='相机可能被占用，关闭其他相机应用后重试'
+ else if(e.name==='NotFoundError')hint='没有检测到摄像头'
+ stop();say(hint,7500)}}
 
 byId('help').onclick=()=>guide.showModal?guide.showModal():guide.setAttribute('open','')
 byId('closeHelp').onclick=()=>guide.close?guide.close():guide.removeAttribute('open')
